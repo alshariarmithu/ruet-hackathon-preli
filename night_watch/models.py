@@ -73,6 +73,48 @@ BUILTIN_FACTS: frozenset[str] = frozenset(
     }
 )
 
+# Exact 36 event.* keywords defined in Rule Language §2 (pages 10-11).
+EVENT_FIELD_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "event.type",
+        "event.amount",
+        "event.account_id",
+        "event.customer.id",
+        "event.customer.segment",
+        "event.customer.age_band",
+        "event.customer.account_age_days",
+        "event.customer.last_active_days",
+        "event.customer.avg_monthly_out",
+        "event.customer.home_geo",
+        "event.geo",
+        "event.device_id",
+        "event.rail",
+        "event.memo",
+        "event.counterparty.account_id",
+        "event.counterparty.bank",
+        "event.counterparty.name",
+        "event.counterparty.first_seen",
+        "event.agent_id",
+        "event.card_id",
+        "event.merchant.id",
+        "event.merchant.category",
+        "event.merchant.country",
+        "event.entry_mode",
+        "event.biller_category",
+        "event.source",
+        "event.source_country",
+        "event.success",
+        "event.old_device_id",
+        "event.new_device_id",
+        "event.method",
+        "event.beneficiary.account_id",
+        "event.beneficiary.bank",
+        "event.beneficiary.name",
+        "event.ref_seq",
+        "event.verdict",
+    }
+)
+
 
 @dataclass(frozen=True)
 class RuleOutcome:

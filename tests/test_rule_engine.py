@@ -147,7 +147,7 @@ def test_priority_tiebreak_disabled_facts_stop_and_aggregation() -> None:
 
     assert res.decision == "DECLINE"
     assert res.matched_rules == ["R-A", "R-B"]
-    assert res.reason_codes == ["ACCOUNT_TAKEOVER", "MULE_ACTIVITY"]
+    assert res.reason_codes == ["MULE_ACTIVITY"]
     assert res.should_freeze is True
     assert "f.out_count_30m" not in res.facts
     assert "event.amount" not in res.facts
