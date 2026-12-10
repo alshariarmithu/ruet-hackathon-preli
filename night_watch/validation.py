@@ -48,12 +48,17 @@ def parse_json_object(raw_body: bytes) -> dict[str, Any]:
 
 
 def canonicalize_payload(payload: dict[str, Any]) -> str:
-    """Produce a deterministic canonical string for exact payload equality.
+    """Produce a deterministic canonical string used to detect duplicates vs PAYLOAD_MISMATCH.
 
     JSON serialization naturally preserves type distinctions such as 1 vs true
     and ignores object key order.
+
+    `received_at` is excluded: it is network-delay metadata (Problem Statement §7.2:
+    "delayed by the network by different amounts ... no rule and no pipeline step uses it"),
+    so a re-delivered copy with a different `received_at` is still the same event.
     """
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    comparable = {k: v for k, v in payload.items() if k != "received_at"}
+    return json.dumps(comparable, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
 def _is_strict_int(val: Any) -> bool:
