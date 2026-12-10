@@ -26,6 +26,7 @@ class _BufferedEvent:
     ts_dhaka: datetime
     payload: dict[str, Any]
     payload_canon: str
+    arrived_at: float
     futures: list[asyncio.Future[tuple[int, dict[str, Any]]]] = field(
         default_factory=list
     )
@@ -111,20 +112,39 @@ class SessionState:
                 return 409, {"error": "PAYLOAD_MISMATCH"}
             fut = asyncio.get_running_loop().create_future()
             buffered.futures.append(fut)
-            return await fut
+            return await self._await_buffered_future(seq, fut)
 
         # 5. New valid future or in-order event: place into buffer and trigger drain.
-        fut = asyncio.get_running_loop().create_future()
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
         self.buffer[seq] = _BufferedEvent(
             seq=seq,
             event_type=event_type,
             ts_dhaka=ts_dhaka,
             payload=payload,
             payload_canon=payload_canon,
+            arrived_at=loop.time(),
             futures=[fut],
         )
         self._trigger_drain()
-        return await fut
+        return await self._await_buffered_future(seq, fut)
+
+    async def _await_buffered_future(
+        self, seq: int, fut: asyncio.Future[tuple[int, dict[str, Any]]]
+    ) -> tuple[int, dict[str, Any]]:
+        try:
+            return await fut
+        except asyncio.CancelledError:
+            if not fut.done():
+                fut.cancel()
+            entry = self.buffer.get(seq)
+            if entry is not None:
+                entry.futures = [f for f in entry.futures if not f.done()]
+                if not entry.futures:
+                    del self.buffer[seq]
+                    if not self.buffer:
+                        self._cancel_gap_timer()
+            raise
 
     def _trigger_drain(self) -> None:
         if self._draining or self._closed:
@@ -143,9 +163,19 @@ class SessionState:
             while not self._closed and self.next_seq in self.buffer:
                 self._cancel_gap_timer()
                 entry = self.buffer.pop(self.next_seq)
+                if all(f.done() for f in entry.futures):
+                    # All callers disconnected/timed out before execution; never mutate state.
+                    continue
                 self._in_flight = entry
 
-                status, body = await self._execute_entry(entry)
+                try:
+                    status, body = await self._execute_entry(entry)
+                except Exception:
+                    self._in_flight = None
+                    for fut in entry.futures:
+                        if not fut.done():
+                            fut.set_result((500, {"error": "INTERNAL_ERROR"}))
+                    break
 
                 self.responses[entry.seq] = _CachedResponse(
                     payload_canon=entry.payload_canon,
@@ -159,6 +189,12 @@ class SessionState:
                     if not fut.done():
                         fut.set_result((status, body))
         finally:
+            if self._in_flight is not None:
+                entry = self._in_flight
+                self._in_flight = None
+                for fut in entry.futures:
+                    if not fut.done():
+                        fut.set_result((500, {"error": "INTERNAL_ERROR"}))
             self._draining = False
             self._drain_task = None
             if not self._closed:
@@ -176,7 +212,7 @@ class SessionState:
                     entry.payload["config"]["rules"]
                 )
                 self.ruleset = compiled
-            except CompilationError:
+            except (CompilationError, Exception):
                 # Rule Language §1.8: night exists with config/accounts, empty rules (default only).
                 return 422, {"error": "COMPILATION_FAILED"}
 
@@ -198,7 +234,7 @@ class SessionState:
                     self.ruleset,
                 )
                 self.ruleset = compiled
-            except CompilationError:
+            except (CompilationError, Exception):
                 # Rule Language §1.8: previous ruleset remains in force; consumes seq.
                 return 422, {"error": "COMPILATION_FAILED"}
 
@@ -223,12 +259,14 @@ class SessionState:
         return 200, body
 
     def _ensure_gap_timer(self) -> None:
-        if self._gap_timer is not None or self._closed:
+        if self._gap_timer is not None or self._closed or not self.buffer:
             return
-        delay_s = self.gap_timeout_ms / 1000.0
-        self._gap_timer = asyncio.get_running_loop().call_later(
-            delay_s, self._on_gap_timeout
+        loop = asyncio.get_running_loop()
+        earliest_arrived = min(e.arrived_at for e in self.buffer.values())
+        delay_s = max(
+            0.0, earliest_arrived + (self.gap_timeout_ms / 1000.0) - loop.time()
         )
+        self._gap_timer = loop.call_later(delay_s, self._on_gap_timeout)
 
     def _cancel_gap_timer(self) -> None:
         if self._gap_timer is not None:

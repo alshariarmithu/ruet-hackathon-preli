@@ -50,10 +50,15 @@ def parse_json_object(raw_body: bytes) -> dict[str, Any]:
 def canonicalize_payload(payload: dict[str, Any]) -> str:
     """Produce a deterministic canonical string for exact payload equality.
 
+    Excludes `received_at` (Problem Statement §7.2: receipt time is not used by any
+    rule or pipeline step, so duplicate deliveries may carry a later `received_at`).
     JSON serialization naturally preserves type distinctions such as 1 vs true
     and ignores object key order.
     """
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    normalized = {k: v for k, v in payload.items() if k != "received_at"}
+    return json.dumps(
+        normalized, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
 
 
 def _is_strict_int(val: Any) -> bool:
@@ -209,7 +214,9 @@ def validate_envelope(payload: dict[str, Any]) -> tuple[str, int, str, datetime]
         raise ValidationError("UNKNOWN_TYPE")
 
     ts = parse_timestamp(_require(payload, "ts"))
-    parse_timestamp(_require(payload, "received_at"))
+    received_at = parse_timestamp(_require(payload, "received_at"))
+    if received_at < ts:
+        raise ValidationError("INVALID_FIELD")
 
     if event_type == "SESSION_START" and seq != 1:
         raise ValidationError("INVALID_FIELD")
@@ -221,6 +228,7 @@ def validate_event_body(
     payload: dict[str, Any],
     event_type: str,
     known_accounts: frozenset[str] | set[str] | None = None,
+    account_owners: dict[str, str] | None = None,
 ) -> None:
     """Validate event-type-specific fields and account membership."""
     if event_type == "SESSION_START":
@@ -311,6 +319,9 @@ def validate_event_body(
                 raise ValidationError("UNKNOWN_ACCOUNT")
             if rail == "INTERNAL" and cp["account_id"] not in known_accounts:
                 raise ValidationError("UNKNOWN_ACCOUNT")
+        if account_owners is not None:
+            if account_owners.get(account_id) != payload["customer"]["id"]:
+                raise ValidationError("INVALID_FIELD")
         return
     else:  # pragma: no cover
         raise ValidationError("UNKNOWN_TYPE")
@@ -318,3 +329,6 @@ def validate_event_body(
     if event_type in MONEY_TYPES and known_accounts is not None:
         if account_id not in known_accounts:
             raise ValidationError("UNKNOWN_ACCOUNT")
+        if account_owners is not None:
+            if account_owners.get(account_id) != payload["customer"]["id"]:
+                raise ValidationError("INVALID_FIELD")

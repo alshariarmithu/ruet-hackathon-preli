@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .rule_compiler import DummyRuleCompiler, RuleCompiler
+from .rule_compiler import LLMRuleCompiler, RuleCompiler
 from .session import SessionState
 from .validation import (
     ValidationError,
@@ -19,7 +19,7 @@ class NightWatchEngine:
     """Routes incoming /decide requests through validation, isolation, and execution."""
 
     def __init__(self, compiler: RuleCompiler | None = None) -> None:
-        self.compiler: RuleCompiler = compiler or DummyRuleCompiler()
+        self.compiler: RuleCompiler = compiler or LLMRuleCompiler.from_env()
         self.sessions: dict[str, SessionState] = {}
 
     async def handle_raw_decide(self, raw_body: bytes) -> tuple[int, dict[str, Any]]:
@@ -64,6 +64,7 @@ class NightWatchEngine:
                     payload,
                     event_type,
                     known_accounts=session.known_accounts,
+                    account_owners=session.ledger.account_owners,
                 )
             except ValidationError as exc:
                 return exc.status, {"error": exc.code}

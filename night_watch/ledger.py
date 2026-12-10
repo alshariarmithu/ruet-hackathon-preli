@@ -99,9 +99,9 @@ class BankLedger:
         # Step 1: Money coming in. Always credited, even into a frozen account. No rules.
         account_id = payload["account_id"]
         amount = payload["amount"]
-        self.balances[account_id] += amount
-        balance_after = self.balances[account_id]
+        balance_after = self.balances[account_id] + amount
 
+        # Write history before mutating balances so a bookkeeping failure never double-credits.
         self.history.append(
             HistoryEvent(
                 seq=seq,
@@ -111,6 +111,7 @@ class BankLedger:
                 decision="APPROVE",
             )
         )
+        self.balances[account_id] = balance_after
 
         return {
             "decision": "APPROVE",
@@ -132,9 +133,6 @@ class BankLedger:
         account_id = payload["account_id"]
         amount = payload["amount"]
 
-        if event_type == "TRANSFER":
-            self.transfer_payees[seq] = payload["counterparty"]["account_id"]
-
         # Step 2: Frozen account.
         if account_id in self.frozen_accounts:
             balance_after = self.balances[account_id]
@@ -147,6 +145,8 @@ class BankLedger:
                     decision="DECLINE",
                 )
             )
+            if event_type == "TRANSFER":
+                self.transfer_payees[seq] = payload["counterparty"]["account_id"]
             return {
                 "decision": "DECLINE",
                 "reason_codes": ["ACCOUNT_FROZEN"],
@@ -168,6 +168,8 @@ class BankLedger:
                     decision="DECLINE",
                 )
             )
+            if event_type == "TRANSFER":
+                self.transfer_payees[seq] = payload["counterparty"]["account_id"]
             return {
                 "decision": "DECLINE",
                 "reason_codes": ["INSUFFICIENT_FUNDS"],
@@ -195,6 +197,7 @@ class BankLedger:
         matched_rules = list(eval_res.matched_rules)
 
         # Step 5: Hold capacity (by Dhaka clock hour of event ts).
+        consume_hold_bucket: str | None = None
         if decision == "HOLD":
             hour_bucket = ts_dhaka.strftime("%Y-%m-%dT%H")
             if self.holds_per_hour[hour_bucket] >= self.hold_capacity_per_hour:
@@ -202,15 +205,33 @@ class BankLedger:
                 reason_codes = ["HOLD_CAPACITY_EXCEEDED"]
                 # matched_rules does NOT change; capacity is NOT consumed.
             else:
-                self.holds_per_hour[hour_bucket] += 1
+                consume_hold_bucket = hour_bucket
 
         # Step 6: Freeze (final DECLINE + any matched DECLINE rule has freeze=true).
         actions: list[dict[str, str]] = []
-        if decision == "DECLINE" and eval_res.should_freeze:
-            self.frozen_accounts.add(account_id)
+        will_freeze = decision == "DECLINE" and eval_res.should_freeze
+        if will_freeze:
             actions.append({"type": "FREEZE", "account_id": account_id})
 
-        # Step 7: Apply money effect, set balance_after, record history.
+        # Step 7: Append history BEFORE mutating balances/holds/freezes so a bookkeeping
+        # fault can never leave a partial debit behind for a retry to double-charge.
+        self.history.append(
+            HistoryEvent(
+                seq=seq,
+                type=event_type,
+                ts=ts_dhaka,
+                payload=payload,
+                decision=decision,
+            )
+        )
+
+        if event_type == "TRANSFER":
+            self.transfer_payees[seq] = payload["counterparty"]["account_id"]
+        if consume_hold_bucket is not None:
+            self.holds_per_hour[consume_hold_bucket] += 1
+        if will_freeze:
+            self.frozen_accounts.add(account_id)
+
         if decision == "APPROVE":
             self.balances[account_id] -= amount
             if event_type == "TRANSFER" and payload["rail"] == "INTERNAL":
@@ -233,15 +254,6 @@ class BankLedger:
         # DECLINE changes no balance.
 
         balance_after = self.balances[account_id]
-        self.history.append(
-            HistoryEvent(
-                seq=seq,
-                type=event_type,
-                ts=ts_dhaka,
-                payload=payload,
-                decision=decision,
-            )
-        )
 
         rules_part = (
             f"by {', '.join(matched_rules)}" if matched_rules else "by default"
@@ -272,6 +284,16 @@ class BankLedger:
         ref_seq = payload["ref_seq"]
         verdict = payload["verdict"]
 
+        self.history.append(
+            HistoryEvent(
+                seq=seq,
+                type="ANALYST_VERDICT",
+                ts=ts_dhaka,
+                payload=payload,
+                decision="ACK",
+            )
+        )
+
         # Section 10.4: A FRAUD verdict on a TRANSFER marks its payee confirmed_fraud
         # regardless of what was originally decided about that transfer.
         if verdict == "FRAUD" and ref_seq in self.transfer_payees:
@@ -293,13 +315,4 @@ class BankLedger:
                 ):
                     self.balances[hold.counterparty_account_id] += hold.amount
 
-        self.history.append(
-            HistoryEvent(
-                seq=seq,
-                type="ANALYST_VERDICT",
-                ts=ts_dhaka,
-                payload=payload,
-                decision="ACK",
-            )
-        )
         return make_ack()

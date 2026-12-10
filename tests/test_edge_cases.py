@@ -416,4 +416,107 @@ def test_remaining_event_types_validation() -> None:
                 "error": "MISSING_FIELD"
             }
 
+            # received_at earlier than ts -> INVALID_FIELD
+            bad_ra = make_transfer("S-V2", 2, "2026-12-10T22:05:00+06:00")
+            bad_ra["received_at"] = "2026-12-10T22:04:59+06:00"
+            r_ra = await client.post("/decide", json=bad_ra)
+            assert r_ra.status_code == 400
+            assert r_ra.json() == {"error": "INVALID_FIELD"}
+
+            # customer.id != owner of account_id -> INVALID_FIELD
+            bad_owner = make_transfer(
+                "S-V2", 2, "2026-12-10T22:05:00+06:00", account_id="A-2"
+            )
+            r_own = await client.post("/decide", json=bad_owner)
+            assert r_own.status_code == 400
+            assert r_own.json() == {"error": "INVALID_FIELD"}
+
+    asyncio.run(_run())
+
+
+def test_duplicate_with_changed_received_at_and_cancelled_timeout_no_debit() -> None:
+    """Retries with later received_at return original response; cancelled waiting events never debit."""
+    import time
+    from unittest.mock import patch
+
+    async def _run() -> None:
+        app = create_app()
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+            ) as client:
+                await client.post(
+                    "/decide", json=make_session_start("S-DUP-RA", gap_timeout_ms=100)
+                )
+                ev2 = make_transfer("S-DUP-RA", 2, "2026-12-10T22:01:00+06:00", amount=5000)
+                r2 = await client.post("/decide", json=ev2)
+                assert r2.status_code == 200
+
+                # Retry cached seq=2 with a later received_at -> identical 200 response
+                ev2_later = {**ev2, "received_at": "2026-12-10T22:05:00+06:00"}
+                r2_dup = await client.post("/decide", json=ev2_later)
+                assert r2_dup.status_code == 200
+                assert r2_dup.json() == r2.json()
+
+                # Retry buffered seq=4 with a later received_at -> identical 200 response
+                ev4 = make_transfer("S-DUP-RA", 4, "2026-12-10T22:03:00+06:00", amount=3000)
+                ev4_later = {**ev4, "received_at": "2026-12-10T22:06:00+06:00"}
+                t4a = asyncio.create_task(client.post("/decide", json=ev4))
+                await asyncio.sleep(0.015)
+                t4b = asyncio.create_task(client.post("/decide", json=ev4_later))
+                ev3 = make_transfer("S-DUP-RA", 3, "2026-12-10T22:02:00+06:00", amount=2000)
+                await client.post("/decide", json=ev3)
+                r4a, r4b = await asyncio.gather(t4a, t4b)
+                assert r4a.status_code == 200
+                assert r4b.status_code == 200
+                assert r4a.json() == r4b.json()
+
+                # Six simultaneous gaps finish within 1x gap_timeout_ms (no stacking!)
+                await client.post(
+                    "/decide", json=make_session_start("S-6G", gap_timeout_ms=120)
+                )
+                t0 = time.monotonic()
+                resps = await asyncio.gather(
+                    *(
+                        client.post(
+                            "/decide",
+                            json=make_transfer(
+                                "S-6G", n, f"2026-12-10T22:00:{n:02d}+06:00", amount=10
+                            ),
+                        )
+                        for n in (3, 5, 7, 9, 11, 13)
+                    )
+                )
+                elapsed = time.monotonic() - t0
+                assert all(r.status_code == 200 for r in resps)
+                assert elapsed < 0.45, f"Six simultaneous gaps stacked to {elapsed:.2f}s"
+
+                # Cancelled waiting request must NOT debit after disconnect
+                await client.post(
+                    "/decide", json=make_session_start("S-CANC", gap_timeout_ms=150)
+                )
+                ev_wait = make_transfer("S-CANC", 3, "2026-12-10T22:02:00+06:00", amount=1000)
+                waiter = asyncio.create_task(client.post("/decide", json=ev_wait))
+                await asyncio.sleep(0.02)
+                waiter.cancel()
+                try:
+                    await waiter
+                except asyncio.CancelledError:
+                    pass
+                await asyncio.sleep(0.2)
+                assert app.state.engine.sessions["S-CANC"].ledger.balances["A-1"] == 100000
+
+                # History write failure never leaves a partial debit behind for retry
+                await client.post("/decide", json=make_session_start("S-ATOMIC"))
+                ledger = app.state.engine.sessions["S-ATOMIC"].ledger
+                ev_atom = make_transfer("S-ATOMIC", 2, "2026-12-10T22:01:00+06:00", amount=1000)
+                with patch.object(ledger.history, "append", side_effect=RuntimeError("fault")):
+                    r_fail = await client.post("/decide", json=ev_atom)
+                assert r_fail.status_code == 500
+                r_retry = await client.post("/decide", json=ev_atom)
+                assert r_retry.status_code == 200
+                assert r_retry.json()["balance_after"] == 99000
+        finally:
+            app.state.engine.close()
+
     asyncio.run(_run())

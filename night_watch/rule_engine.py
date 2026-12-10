@@ -13,7 +13,12 @@ from .features import (
     compute_facts_for_names,
     get_event_fact,
 )
-from .models import CompiledRule, CompiledRuleset, DECISION_SEVERITY
+from .models import (
+    CompiledRule,
+    CompiledRuleset,
+    DECISION_SEVERITY,
+    EVENT_FIELD_KEYWORDS,
+)
 
 
 @dataclass(frozen=True)
@@ -69,7 +74,7 @@ def _resolve_fact(
     payload: dict[str, Any],
     computed_facts: dict[str, Any],
 ) -> Any:
-    if fact_name.startswith("event."):
+    if fact_name in EVENT_FIELD_KEYWORDS:
         return get_event_fact(payload, fact_name)
     if fact_name in computed_facts:
         return computed_facts[fact_name]
@@ -209,7 +214,11 @@ def evaluate_ruleset(
 
     reason_codes: list[str] = []
     for r in matched:
-        if r.then.reason != "NONE" and r.then.reason not in reason_codes:
+        if (
+            r.then.decision == final_decision
+            and r.then.reason != "NONE"
+            and r.then.reason not in reason_codes
+        ):
             reason_codes.append(r.then.reason)
     if not reason_codes:
         reason_codes = ["NONE"]
