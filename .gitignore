@@ -7,3 +7,6 @@ venv/
 .env.*
 *.log
 .DS_Store
+
+# Private team notes
+HACKATHON_RULES.md
