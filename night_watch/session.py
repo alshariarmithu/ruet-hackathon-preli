@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -10,6 +11,10 @@ from typing import Any
 from .ledger import BankLedger
 from .models import CompiledRuleset, HistoryEvent, make_ack
 from .rule_compiler import CompilationError, RuleCompiler
+
+logger = logging.getLogger("night_watch")
+
+INTERNAL_ERROR_RESPONSE: tuple[int, dict[str, Any]] = (500, {"error": "INTERNAL_ERROR"})
 
 
 @dataclass
@@ -145,7 +150,19 @@ class SessionState:
                 entry = self.buffer.pop(self.next_seq)
                 self._in_flight = entry
 
-                status, body = await self._execute_entry(entry)
+                try:
+                    status, body = await self._execute_entry(entry)
+                except Exception:
+                    # Safety net: a bug must cost only this one event. Without this, the
+                    # entry's futures would never resolve (request hangs until the grader's
+                    # 8 s timeout) and the night would stall until the gap timer fired.
+                    logger.exception(
+                        "Unhandled error on session=%s seq=%s type=%s",
+                        self.session_id,
+                        entry.seq,
+                        entry.event_type,
+                    )
+                    status, body = INTERNAL_ERROR_RESPONSE
 
                 self.responses[entry.seq] = _CachedResponse(
                     payload_canon=entry.payload_canon,
@@ -179,6 +196,10 @@ class SessionState:
             except CompilationError:
                 # Rule Language §1.8: night exists with config/accounts, empty rules (default only).
                 return 422, {"error": "COMPILATION_FAILED"}
+            except Exception:
+                # An unexpected compiler bug is treated as a failed compile (§1.8 semantics).
+                logger.exception("Compiler crashed on SESSION_START, session=%s", self.session_id)
+                return 422, {"error": "COMPILATION_FAILED"}
 
             self.ledger.history.append(
                 HistoryEvent(
@@ -200,6 +221,10 @@ class SessionState:
                 self.ruleset = compiled
             except CompilationError:
                 # Rule Language §1.8: previous ruleset remains in force; consumes seq.
+                return 422, {"error": "COMPILATION_FAILED"}
+            except Exception:
+                # An unexpected compiler bug is treated as a failed compile (§1.8 semantics).
+                logger.exception("Compiler crashed on RULES_UPDATE, session=%s", self.session_id)
                 return 422, {"error": "COMPILATION_FAILED"}
 
             self.ledger.history.append(

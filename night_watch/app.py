@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
@@ -13,6 +14,8 @@ from starlette.routing import Route
 from .engine import NightWatchEngine
 from .rule_compiler import RuleCompiler
 
+logger = logging.getLogger("night_watch")
+
 
 def create_app(compiler: RuleCompiler | None = None) -> Starlette:
     """Create a configured Night Watch Starlette ASGI app."""
@@ -22,8 +25,13 @@ def create_app(compiler: RuleCompiler | None = None) -> Starlette:
         return JSONResponse({"status": "ok"}, status_code=200)
 
     async def decide(request: Request) -> JSONResponse:
-        raw_body = await request.body()
-        status, body = await engine.handle_raw_decide(raw_body)
+        try:
+            raw_body = await request.body()
+            status, body = await engine.handle_raw_decide(raw_body)
+        except Exception:
+            # Safety net: always answer with JSON instead of Starlette's plain-text 500.
+            logger.exception("Unhandled error in /decide")
+            status, body = 500, {"error": "INTERNAL_ERROR"}
         return JSONResponse(body, status_code=status)
 
     @asynccontextmanager
